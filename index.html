@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GIF por gestos</title>
+
+  <style>
+    body {
+      margin: 0;
+      background: #101010;
+      color: white;
+      font-family: Arial, sans-serif;
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+    }
+
+    .app {
+      width: min(900px, 96vw);
+      text-align: center;
+    }
+
+    .stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: black;
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow: 0 0 30px rgba(0, 0, 0, 0.7);
+    }
+
+    video,
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+
+    canvas {
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    #gifSticker {
+      position: absolute;
+      width: 160px;
+      height: 160px;
+      object-fit: contain;
+      display: none;
+      z-index: 3;
+      pointer-events: none;
+    }
+
+    .panel {
+      margin-top: 14px;
+      line-height: 1.5;
+      font-size: 16px;
+      opacity: 0.95;
+    }
+
+    #gesture {
+      color: #ffd166;
+      font-weight: bold;
+    }
+
+    button {
+      margin-top: 14px;
+      padding: 12px 20px;
+      border: 0;
+      border-radius: 12px;
+      background: white;
+      color: black;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    button:hover {
+      background: #e5e5e5;
+    }
+
+    .warning {
+      margin-top: 10px;
+      color: #ffb4b4;
+      font-size: 14px;
+      min-height: 20px;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="app">
+    <h2>Honey</h2>
+
+    <div class="stage" id="stage">
+      <video id="video" autoplay muted playsinline></video>
+      <canvas id="canvas"></canvas>
+
+      <!-- Cambia cat.gif por tu GIF -->
+      <img id="gifSticker" src="https://media0.giphy.com/media/v1.Y2lkPTc5MGI3NjExbDRnZmlhdm03cnJlMTYzN2VwM3Z0bXQzNnZsZGd4Z2VxbHB2emNtYyZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/98MaHVwJOmWMz4cz1K/giphy.gif" alt="gif" />
+    </div>
+
+    <div class="panel">
+      Gesto: <span id="gesture">ninguno</span><br />
+      Mano abierta: mostrar | Puño: ocultar | Índice: seguir dedo
+    </div>
+
+    <button id="startBtn">Activar cámara</button>
+    <div class="warning" id="warning"></div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+  <script>
+    const stage = document.getElementById("stage");
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+
+    const gifSticker = document.getElementById("gifSticker");
+    const gestureLabel = document.getElementById("gesture");
+    const startBtn = document.getElementById("startBtn");
+    const warning = document.getElementById("warning");
+
+    const stickerSize = 160;
+
+    let cameraStream = null;
+    let running = false;
+    let showGif = false;
+
+    let lastActionTime = 0;
+    const cooldown = 350;
+
+    function resizeCanvas() {
+      canvas.width = stage.clientWidth;
+      canvas.height = stage.clientHeight;
+    }
+
+    function setGifVisible(value) {
+      showGif = value;
+      gifSticker.style.display = value ? "block" : "none";
+    }
+
+    function setGifPosition(x, y) {
+      const maxX = stage.clientWidth - stickerSize;
+      const maxY = stage.clientHeight - stickerSize;
+
+      const finalX = Math.max(0, Math.min(x, maxX));
+      const finalY = Math.max(0, Math.min(y, maxY));
+
+      gifSticker.style.left = finalX + "px";
+      gifSticker.style.top = finalY + "px";
+    }
+
+    function fingersUp(landmarks, handedness) {
+      const fingers = [];
+
+      const tips = [4, 8, 12, 16, 20];
+      const joints = [3, 6, 10, 14, 18];
+
+      let thumbUp;
+
+      if (handedness === "Right") {
+        thumbUp = landmarks[4].x < landmarks[3].x;
+      } else {
+        thumbUp = landmarks[4].x > landmarks[3].x;
+      }
+
+      fingers.push(thumbUp ? 1 : 0);
+
+      for (let i = 1; i < tips.length; i++) {
+        const isUp = landmarks[tips[i]].y < landmarks[joints[i]].y;
+        fingers.push(isUp ? 1 : 0);
+      }
+
+      return fingers;
+    }
+
+    function detectGesture(fingers) {
+      const pattern = fingers.join("");
+
+      if (pattern === "11111") return "mano abierta";
+      if (pattern === "00000") return "puño";
+      if (pattern === "01000") return "índice";
+      if (pattern === "10000") return "pulgar";
+      if (pattern === "01100") return "paz";
+
+      return "desconocido";
+    }
+
+    function drawHand(landmarks) {
+      drawConnectors(ctx, landmarks, HAND_CONNECTIONS, {
+        color: "#00ff99",
+        lineWidth: 4
+      });
+
+      drawLandmarks(ctx, landmarks, {
+        color: "#ffffff",
+        lineWidth: 2
+      });
+    }
+
+    function onResults(results) {
+      resizeCanvas();
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      let gesture = "ninguno";
+
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const landmarks = results.multiHandLandmarks[0];
+
+        let handedness = "Right";
+
+        if (
+          results.multiHandedness &&
+          results.multiHandedness[0] &&
+          results.multiHandedness[0].label
+        ) {
+          handedness = results.multiHandedness[0].label;
+        }
+
+        drawHand(landmarks);
+
+        const fingers = fingersUp(landmarks, handedness);
+        gesture = detectGesture(fingers);
+
+        const now = Date.now();
+
+        if (gesture === "índice") {
+          setGifVisible(true);
+
+          const indexTip = landmarks[8];
+
+          const x = (1 - indexTip.x) * canvas.width - stickerSize / 2;
+          const y = indexTip.y * canvas.height - stickerSize / 2;
+
+          setGifPosition(x, y);
+        } else if (now - lastActionTime > cooldown) {
+          if (gesture === "mano abierta") {
+            setGifVisible(true);
+            setGifPosition(40, 50);
+            lastActionTime = now;
+          }
+
+          if (gesture === "puño") {
+            setGifVisible(false);
+            lastActionTime = now;
+          }
+
+          if (gesture === "pulgar") {
+            setGifVisible(true);
+            setGifPosition(canvas.width - stickerSize - 40, 50);
+            lastActionTime = now;
+          }
+
+          if (gesture === "paz") {
+            setGifVisible(true);
+            setGifPosition(40, canvas.height - stickerSize - 40);
+            lastActionTime = now;
+          }
+        }
+      }
+
+      gestureLabel.textContent = gesture;
+    }
+
+    const hands = new Hands({
+      locateFile: function(file) {
+        return "https://cdn.jsdelivr.net/npm/@mediapipe/hands/" + file;
+      }
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.7
+    });
+
+    hands.onResults(onResults);
+
+    async function startCamera() {
+      warning.textContent = "";
+
+      try {
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            facingMode: "user"
+          },
+          audio: false
+        });
+
+        video.srcObject = cameraStream;
+
+        await video.play();
+
+        running = true;
+        startBtn.style.display = "none";
+
+        requestAnimationFrame(processFrame);
+      } catch (error) {
+        warning.textContent =
+          "No se pudo activar la cámara.";
+        console.error(error);
+      }
+    }
+
+    async function processFrame() {
+      if (!running) return;
+
+      if (video.readyState >= 2) {
+        await hands.send({ image: video });
+      }
+
+      requestAnimationFrame(processFrame);
+    }
+
+    startBtn.addEventListener("click", startCamera);
+    window.addEventListener("resize", resizeCanvas);
+
+    resizeCanvas();
+    setGifPosition(40, 50);
+  </script>
+</body>
+</html>
